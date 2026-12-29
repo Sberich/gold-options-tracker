@@ -1,15 +1,31 @@
-name: CME Options & Vol2Vol Tracker v2.0
+name: CME Options & Vol2Vol Tracker v2.1
 on:
   schedule:
-    - cron: '0 1 * * 1-5'    # 08:00 น. ไทย
-    - cron: '0 6 * * 1-5'    # 13:00 น. ไทย
-    - cron: '0 13 * * 1-5'   # 20:00 น. ไทย
+    - cron: '5 1 * * 1-5'    # 08:05 น. ไทย
+    - cron: '5 6 * * 1-5'    # 13:05 น. ไทย
+    - cron: '5 13 * * 1-5'   # 20:05 น. ไทย
   workflow_dispatch:
     inputs:
       asset:
-        description: 'Asset to run (gold, silver, oil, sp500, nasdaq, btc, all)'
+        description: 'Asset to run'
         required: false
         default: 'all'
+        type: choice
+        options:
+          - all
+          - gold
+          - silver
+          - oil
+          - sp500
+          - nasdaq
+          - btc
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cme-tracker-${{ github.event.inputs.asset || 'all' }}
+  cancel-in-progress: false
 
 jobs:
   fetch-and-notify:
@@ -28,8 +44,8 @@ jobs:
       - name: 📦 Install dependencies
         run: pip install -r requirements.txt
 
-      - name: 🚀 Run CME Options Tracker v2.0
+      - name: 🚀 Run CME Options Tracker v2.1
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           TARGET_ASSET: ${{ github.event.inputs.asset || 'all' }}
-        run: python gold_tracker.py $TARGET_ASSET
+        run: python gold_tracker.py "$TARGET_ASSET"
