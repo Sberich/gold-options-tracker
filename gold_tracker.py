@@ -1,8 +1,20 @@
 """
-CME Multi-Asset Options & Vol2Vol Tracker v2.0 (Hardened)
+CME Multi-Asset Options & Vol2Vol Tracker v2.1 (Hardened)
 ─────────────────────────────────────────────────────────
 รองรับ: Gold, Silver, Oil, S&P 500, Nasdaq, Bitcoin
 
+Changelog v2.1 (2026-12-29):
+  - [FIX] Front-Month: เลือก expiry ที่ Total OI สูงสุดในช่วง 12–65 DTE
+  - [FIX] Front-Week/0DTE: รองรับ 0 DTE active และ fallback วันหยุด 8–14 DTE
+  - [FIX] Expected Ranges: ใช้ 252 วันทำการสำหรับ TradFi (365 สำหรับ BTC) + ป้าย ±1σ ~68%
+  - [FIX] Spot Gold: ให้ Gold-API (XAU/USD จริง) เป็นหลัก, Binance PAXG เป็นสำรอง + ระบุป้ายตามจริง
+  - [FIX] Pine Script: ปรับระดับเป็น XAUUSD Spot อัตโนมัติ (แนบ Futures ใน comment) + ใช้ na เมื่อ None
+  - [FEAT] OI Flow: เพิ่ม P/C Ratio, Net ΔOI และ Fresh OI รายวัน (+C / +P) + จำนวนสัญญาที่ Wall
+  - [FEAT] Trade Date: ดึงวันที่ OI As-of จาก CME TradeDatePicker มาแสดง
+  - [HARDEN] ตรวจ header Row 2 (C/P), validate_cme_data, IV sanity bounds, session retry
+  - [HARDEN] Timezone fallback UTC+7 (กัน crash บนเครื่องไม่มี tzdata)
+  - [HARDEN] ASCII chart: clamp ขอบ 10 แถว, แสดง ▪ เมื่อ OI น้อยมาก, รองรับหลาย tag (เช่น NOW/MP)
+  - [HARDEN] เรียงลำดับ embed ตาม ASSETS, ส่ง warning embed เมื่อบางตัวล้มเหลว, ตรวจ sent_count
 Changelog v2.0 (2026-10-23):
   - [FIX] BTC IV: ใช้ Deribit DVOL แทน ^VIX ที่ผิดชนิด (38% vs 19%)
   - [FIX] Per-Expiry Parsing: แยก front-month (≈30 DTE) + front-week (1-5 DTE)
@@ -28,7 +40,7 @@ import random
 import logging
 import requests
 from bs4 import BeautifulSoup
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from requests.adapters import HTTPAdapter
@@ -44,7 +56,10 @@ log = logging.getLogger("tracker")
 
 # ── Config ─────────────────────────────────────────────
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
-TZ = ZoneInfo("Asia/Bangkok")
+try:
+    TZ = ZoneInfo("Asia/Bangkok")
+except Exception:
+    TZ = timezone(timedelta(hours=7))
 
 ASSETS = {
     "gold": {
@@ -58,6 +73,7 @@ ASSETS = {
         "unit": "$",
         "decimals": 1,
         "cal_days": 365,
+        "trading_days": 252,
     },
     "silver": {
         "name": "Silver (COMEX SI)",
@@ -70,6 +86,7 @@ ASSETS = {
         "unit": "$",
         "decimals": 3,
         "cal_days": 365,
+        "trading_days": 252,
     },
     "oil": {
         "name": "Crude Oil WTI (NYMEX CL)",
@@ -82,6 +99,7 @@ ASSETS = {
         "unit": "$",
         "decimals": 2,
         "cal_days": 365,
+        "trading_days": 252,
     },
     "sp500": {
         "name": "E-mini S&P 500 (CME ES)",
@@ -94,6 +112,7 @@ ASSETS = {
         "unit": "pts",
         "decimals": 2,
         "cal_days": 365,
+        "trading_days": 252,
     },
     "nasdaq": {
         "name": "E-mini Nasdaq 100 (CME NQ)",
@@ -106,6 +125,7 @@ ASSETS = {
         "unit": "pts",
         "decimals": 2,
         "cal_days": 365,
+        "trading_days": 252,
     },
     "btc": {
         "name": "Bitcoin Futures (CME BTC)",
@@ -118,6 +138,7 @@ ASSETS = {
         "unit": "$",
         "decimals": 0,
         "cal_days": 365,         # crypto trades 24/7 → calendar days
+        "trading_days": 365,
     },
 }
 
@@ -162,12 +183,19 @@ def safe_int(text):
 
 
 def fmt(val, d):
-    """Format ตัวเลขตามจำนวนทศนิยมของ asset."""
+    """Format ตัวเลขตามจำนวนทศนิยมของ asset (เติม 0 ท้ายให้สม่ำเสมอ)."""
     if val is None:
         return "N/A"
     if d == 0:
         return str(int(round(val)))
-    return str(round(val, d))
+    return f"{val:.{d}f}"
+
+
+def fmt_pine(val, d):
+    """Format ตัวเลขสำหรับ Pine Script (คืน 'na' เมื่อ None เพื่อกัน compile error)."""
+    if val is None:
+        return "na"
+    return fmt(val, d)
 
 
 # ══════════════════════════════════════════════════════
@@ -185,11 +213,22 @@ def find_oi_table(soup):
     return None
 
 
+def parse_trade_date(soup):
+    """ดึงวันที่ Trade Date (OI As-of) จาก CME TradeDatePicker."""
+    for suffix in ("ucTradeDatePicker_lblTrigger", "ucTradeDatePicker_lnkTrigger"):
+        el = soup.find(id=lambda x: x and suffix in x)
+        if el:
+            raw = el.get_text(" ", strip=True)
+            if raw:
+                return re.sub(r"^[A-Za-z]{3},\s*", "", raw).strip()
+    return ""
+
+
 def parse_expiry_headers(table):
     """
     แกะ header ของตาราง เพื่อดึงข้อมูล expiration แต่ละอันอย่างแม่นยำ
     สกัด DTE จาก inner span เพื่อไม่ให้เลขปี (เช่น GCZ6) ปนกับเลข DTE (เช่น 1 DTE)
-    Returns: list of dict {code, dte, expires_date, underlying, underlying_price}
+    Returns: list of dict {code, dte, expires_date, underlying_price}
     """
     rows = table.find_all("tr")
     if len(rows) < 3:
@@ -197,6 +236,17 @@ def parse_expiry_headers(table):
 
     r0_cells = rows[0].find_all(["th", "td"])   # Underlying futures
     r1_cells = rows[1].find_all(["th", "td"])   # Expiry codes + DTE
+    r2_cells = rows[2].find_all(["th", "td"])   # Sub-headers: C / P
+
+    # ตรวจโครงสร้าง Row 2 กัน CME เปลี่ยน layout หรือแทรกคอลัมน์ Total
+    sub_labels = [c.get_text(strip=True).upper() for c in r2_cells]
+    c_count = sum(1 for lbl in sub_labels if lbl == "C")
+    p_count = sum(1 for lbl in sub_labels if lbl == "P")
+    if c_count < 1 or p_count < 1:
+        log.error(
+            f"Unexpected Row 2 header structure (C={c_count}, P={p_count}): {sub_labels[:10]}"
+        )
+        return []
 
     expirations = []
     for i in range(1, len(r1_cells)):            # ข้าม cell แรก "Strike"
@@ -318,46 +368,74 @@ def parse_oi_data(table, num_expirations):
     return data
 
 
+def _calc_expiry_total_oi(oi_data, num_expirations):
+    """คำนวณ Total OI (Call + Put) ต่อ index ของ expiry."""
+    totals = {}
+    if not oi_data:
+        return totals
+    for idx in range(num_expirations):
+        tot = 0
+        for elist in oi_data.values():
+            if idx < len(elist):
+                tot += elist[idx]["call_oi"] + elist[idx]["put_oi"]
+        totals[idx] = tot
+    return totals
+
+
 def select_front_month(expirations, oi_data=None):
     """
-    เลือก Front-Month expiry (DTE ใกล้ 30 ที่สุดในช่วง 15–60 ที่มีสภาพคล่อง OI จริง)
+    เลือก Front-Month expiry ในช่วง 12–65 DTE โดยเน้น Total OI สูงสุด
+    (กัน oil/sp500/nasdaq ไปหยิบ weekly เล็กๆ แทน monthly OPEX หลัก)
     """
-    exp_ois = {}
-    if oi_data:
-        for idx in range(len(expirations)):
-            tot = 0
-            for strike, elist in oi_data.items():
-                if idx < len(elist):
-                    tot += elist[idx]["call_oi"] + elist[idx]["put_oi"]
-            exp_ois[idx] = tot
+    exp_ois = _calc_expiry_total_oi(oi_data, len(expirations))
 
     candidates = []
     for idx, e in enumerate(expirations):
-        if 15 <= e["dte"] <= 60:
-            oi = exp_ois.get(idx, 1)
+        if 12 <= e["dte"] <= 65:
+            oi = exp_ois.get(idx, 0) if oi_data else 0
             candidates.append((idx, e, oi))
 
-    # ถ้ามีตัวเลือกที่มีสภาพคล่อง (OI >= 100 สัญญา) ให้เลือกตัวที่ใกล้ 30 DTE ที่สุด
-    active = [c for c in candidates if c[2] >= 100]
-    if active:
-        # เรียงตามความใกล้ 30 DTE และตามด้วยปริมาณ OI
-        best = min(active, key=lambda c: (abs(c[1]["dte"] - 30), -c[2]))
-        return best[1]
+    if oi_data:
+        active = [c for c in candidates if c[2] > 0]
+        if active:
+            best = max(active, key=lambda c: (c[2], -abs(c[1]["dte"] - 30)))
+            return best[1]
 
     if candidates:
         best = min(candidates, key=lambda c: abs(c[1]["dte"] - 30))
         return best[1]
 
     if expirations:
+        if oi_data:
+            active_all = [
+                (idx, e, exp_ois.get(idx, 0))
+                for idx, e in enumerate(expirations)
+                if exp_ois.get(idx, 0) > 0
+            ]
+            if active_all:
+                return min(active_all, key=lambda c: (abs(c[1]["dte"] - 30), -c[2]))[1]
         return min(expirations, key=lambda e: abs(e["dte"] - 30))
     return None
 
 
-def select_front_week(expirations):
-    """เลือก Front-Week expiry (DTE ต่ำสุดในช่วง 1–7 DTE)."""
-    candidates = [e for e in expirations if 1 <= e["dte"] <= 7]
-    if candidates:
-        return min(candidates, key=lambda e: e["dte"])
+def select_front_week(expirations, oi_data=None):
+    """
+    เลือก Front-Week / 0DTE expiry ที่ยังมี OI จริง
+    เน้น 0–7 DTE (ใกล้หมดอายุที่สุด) และ fallback ไป 8–14 DTE ช่วงวันหยุดยาว
+    """
+    exp_ois = _calc_expiry_total_oi(oi_data, len(expirations))
+
+    def _is_active(idx):
+        return (exp_ois.get(idx, 0) > 0) if oi_data else True
+
+    near = [(idx, e) for idx, e in enumerate(expirations) if 0 <= e["dte"] <= 7 and _is_active(idx)]
+    if near:
+        return min(near, key=lambda c: c[1]["dte"])[1]
+
+    holiday_fb = [(idx, e) for idx, e in enumerate(expirations) if 8 <= e["dte"] <= 14 and _is_active(idx)]
+    if holiday_fb:
+        return min(holiday_fb, key=lambda c: c[1]["dte"])[1]
+
     return None
 
 
@@ -373,10 +451,45 @@ def extract_expiry_oi(oi_data, exp_index):
     return calls, puts
 
 
+def extract_expiry_delta_oi(oi_data, exp_index):
+    """
+    ดึง ΔOI (วันนี้ - วันก่อน) สำหรับ expiry ที่ระบุ
+    คืน (None, None) ถ้าทั้ง expiry ไม่มีข้อมูล Prior OI (กันรายงาน +100% หลอก)
+    """
+    has_prior = False
+    d_calls = {}
+    d_puts = {}
+    for strike, expiry_list in oi_data.items():
+        if exp_index < len(expiry_list):
+            d = expiry_list[exp_index]
+            if d["prior_call"] > 0 or d["prior_put"] > 0:
+                has_prior = True
+            d_calls[strike] = d["call_oi"] - d["prior_call"]
+            d_puts[strike] = d["put_oi"] - d["prior_put"]
+    if not has_prior:
+        return None, None
+    return d_calls, d_puts
+
+
+def validate_cme_data(price, calls, puts):
+    """ตรวจความสมบูรณ์ของข้อมูล CME ก่อนคำนวณ."""
+    if price is None or price <= 0:
+        return False, f"Invalid underlying price: {price}"
+    strikes = sorted(set(calls.keys()) | set(puts.keys()))
+    if len(strikes) < 5:
+        return False, f"Too few strikes ({len(strikes)} < 5)"
+    total_oi = sum(calls.values()) + sum(puts.values())
+    if total_oi <= 0:
+        return False, "Total OI is zero"
+    if not (strikes[0] * 0.80 <= price <= strikes[-1] * 1.20):
+        return False, f"Price {price} far outside strike range [{strikes[0]}..{strikes[-1]}]"
+    return True, "ok"
+
+
 def fetch_cme_data(pid):
     """
     ดึงและแกะข้อมูล CME QuikStrike VOI Heatmap
-    Returns: (expirations, oi_data, price) หรือ None เมื่อล้มเหลว
+    Returns: (expirations, oi_data, price, trade_date) หรือ None เมื่อล้มเหลว
     """
     url = (
         f"https://cmegroup-tools.quikstrike.net/User/QuikStrikeView.aspx"
@@ -399,6 +512,7 @@ def fetch_cme_data(pid):
         return None
 
     soup = BeautifulSoup(resp.text, "html.parser")
+    trade_date = parse_trade_date(soup)
 
     # ── ค้นหาตารางด้วย class ไม่ใช่ index ──
     table = find_oi_table(soup)
@@ -424,8 +538,11 @@ def fetch_cme_data(pid):
     if price == 0.0 and expirations:
         price = expirations[0]["underlying_price"]
 
-    log.info(f"CME pid={pid}: price={price}, expirations={len(expirations)}, strikes={len(oi_data)}")
-    return expirations, oi_data, price
+    log.info(
+        f"CME pid={pid}: price={price}, expirations={len(expirations)}, "
+        f"strikes={len(oi_data)}, as_of='{trade_date}'"
+    )
+    return expirations, oi_data, price, trade_date
 
 
 # ══════════════════════════════════════════════════════
@@ -433,15 +550,19 @@ def fetch_cme_data(pid):
 # ══════════════════════════════════════════════════════
 
 def get_iv_yahoo(symbol, fallback):
-    """ดึง IV จาก Yahoo Finance (GVZ, OVX, VIX, VXN)."""
+    """ดึง IV จาก Yahoo Finance (GVZ, VXSLV, OVX, VIX, VXN)."""
     try:
+        session = make_session(retries=2, backoff=0.5)
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-        resp = requests.get(
+        resp = session.get(
             url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6
         )
         resp.raise_for_status()
         p = resp.json()["chart"]["result"][0]["meta"]["regularMarketPrice"]
         iv = float(p) / 100
+        if not (0.01 <= iv <= 5.0):
+            log.warning(f"Yahoo IV out of bounds ({symbol}): {iv} → fallback {fallback}")
+            return fallback, True
         log.info(f"Yahoo IV ({symbol}): {iv:.3f}")
         return iv, False   # (value, is_fallback)
     except Exception as e:
@@ -452,6 +573,7 @@ def get_iv_yahoo(symbol, fallback):
 def get_iv_deribit(currency="BTC", fallback=0.52):
     """ดึง 30-day IV จาก Deribit DVOL (สำหรับ crypto)."""
     try:
+        session = make_session(retries=2, backoff=0.5)
         now_ms = int(time.time() * 1000)
         start_ms = now_ms - 86400 * 1000   # 24 ชม. ก่อน
         url = (
@@ -461,12 +583,15 @@ def get_iv_deribit(currency="BTC", fallback=0.52):
             f"&end_timestamp={now_ms}"
             f"&resolution=1D"
         )
-        resp = requests.get(url, timeout=10)
+        resp = session.get(url, timeout=10)
         resp.raise_for_status()
         data = resp.json()["result"]["data"]
         if data:
-            dvol = data[-1][4]   # close value
-            iv = dvol / 100      # DVOL มาเป็น % (เช่น 37.8 → 0.378)
+            dvol = float(data[-1][4])   # close value
+            iv = dvol / 100             # DVOL มาเป็น % (เช่น 37.8 → 0.378)
+            if not (0.05 <= iv <= 5.0):
+                log.warning(f"Deribit DVOL out of bounds ({currency}): {iv} → fallback {fallback}")
+                return fallback, True
             log.info(f"Deribit DVOL ({currency}): {iv:.3f}")
             return iv, False
     except Exception as e:
@@ -487,43 +612,57 @@ def get_volatility(cfg):
 # ══════════════════════════════════════════════════════
 
 def get_spot_gold():
-    """ดึงราคาทอง Spot (XAU/USD) พร้อม fallback chain ป้องกัน US IP block."""
+    """
+    ดึงราคาทอง Spot (XAU/USD): ใช้ Gold-API.com เป็นหลัก (Spot จริง)
+    และ fallback ไป Binance Vision (PAXG proxy) เมื่อหลักล้มเหลว
+    Returns: (price, source_name, is_proxy)
+    """
     sources = [
+        (
+            "Gold-API",
+            "https://api.gold-api.com/price/XAU",
+            lambda d: float(d["price"]),
+            False,
+        ),
         (
             "Binance Vision",
             "https://data-api.binance.vision/api/v3/ticker/price?symbol=PAXGUSDT",
             lambda d: float(d["price"]),
-        ),
-        (
-            "Gold-API.com",
-            "https://api.gold-api.com/price/XAU",
-            lambda d: float(d["price"]),
+            True,
         ),
     ]
 
-    for name, url, parser in sources:
+    session = make_session(retries=2, backoff=0.5)
+    for name, url, parser, is_proxy in sources:
         try:
-            r = requests.get(url, timeout=5)
+            r = session.get(url, timeout=6)
             r.raise_for_status()
             price = round(parser(r.json()), 1)
-            log.info(f"Spot gold from {name}: {price}")
-            return price, name
+            if price <= 0:
+                log.warning(f"Spot gold {name} returned non-positive price: {price}")
+                continue
+            log.info(f"Spot gold from {name}: {price} (proxy={is_proxy})")
+            return price, name, is_proxy
         except Exception as e:
             log.warning(f"Spot gold {name} failed: {e}")
 
-    return None, None
+    return None, None, False
 
 
 # ══════════════════════════════════════════════════════
 #  Calculations
 # ══════════════════════════════════════════════════════
 
-def calc_ranges(price, iv, cal_days, decimals):
-    """คำนวณ Expected Range (1-day, 5-day, 30-day)."""
+def calc_ranges(price, iv, trading_days, decimals):
+    """
+    คำนวณ Expected Range (±1σ ≈ 68% probability):
+      - 1-Day / 5-Day: ใช้ trading_days (252 สำหรับ TradFi, 365 สำหรับ BTC)
+      - 30-Day: ใช้ 30/365 (1 เดือนปฏิทิน)
+    """
     d = decimals
-    m_1d = price * iv * math.sqrt(1 / cal_days)
-    m_5d = price * iv * math.sqrt(5 / cal_days)
-    m_30d = price * iv * math.sqrt(30 / cal_days)
+    m_1d = price * iv * math.sqrt(1 / trading_days)
+    m_5d = price * iv * math.sqrt(5 / trading_days)
+    m_30d = price * iv * math.sqrt(30 / 365)
     return (
         (round(price - m_1d, d), round(price + m_1d, d), round(m_1d, d)),
         (round(price - m_5d, d), round(price + m_5d, d), round(m_5d, d)),
@@ -578,38 +717,61 @@ def find_walls(calls, puts, price):
 #  ASCII Chart
 # ══════════════════════════════════════════════════════
 
+def _oi_bar(oi, max_oi):
+    """แปลง OI เป็นแท่ง ASCII (ไม่ให้ค่าบวกน้อยๆ หายเป็นช่องว่าง)."""
+    if oi <= 0:
+        return ""
+    ratio = oi / max_oi
+    if ratio < 0.125:
+        return "▪"
+    return "█" * max(1, min(4, round(ratio * 4)))
+
+
+def _fmt_strike(s):
+    """Format strike แบบกระชับโดยไม่ทำทศนิยม .25/.75 หาย (เช่น Silver)."""
+    if s == int(s):
+        return f"{int(s)}"
+    return f"{s:.2f}".rstrip("0").rstrip(".")
+
+
 def make_ascii_chart(calls, puts, price, max_pain, call_wall, put_wall, n=10):
-    """สร้าง ASCII OI chart แบบกระชับ (กว้างเพียง 25 ตัวอักษร ไม่ตกบรรทัดบนมือถือ)."""
+    """สร้าง ASCII OI chart แบบกระชับ (ไม่ตกบรรทัดบนมือถือ, แสดง ▪ สำหรับ OI น้อย)."""
     strikes = sorted(set(calls.keys()) | set(puts.keys()))
     strikes = [s for s in strikes if calls.get(s, 0) > 0 or puts.get(s, 0) > 0]
     if not strikes:
         return ""
 
     atm_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - price))
-    start = max(0, atm_idx - n // 2)
+    start = max(0, min(atm_idx - n // 2, len(strikes) - n))
     subset = strikes[start : start + n][::-1]   # High → Low (TradingView style)
 
     max_oi = max(
         (max(calls.get(s, 0), puts.get(s, 0)) for s in subset), default=1
     ) or 1
 
-    lines = ["```", f"{'STRIKE':>6} | {'CALL':^4} | {'PUT':^4}"]
-    lines.append("-" * 21)
+    strike_labels = [_fmt_strike(s) for s in subset]
+    w = max(6, max((len(lbl) for lbl in strike_labels), default=6))
+    sep_len = w + 15
 
-    for s in subset:
-        s_str = f"{int(s)}" if s == int(s) else f"{s:.1f}"
-        c_bar = "█" * int(calls.get(s, 0) / max_oi * 4)
-        p_bar = "█" * int(puts.get(s, 0) / max_oi * 4)
-        tag = ""
-        if abs(s - price) == min(abs(x - price) for x in subset):
-            tag = " ←NOW"
-        elif max_pain is not None and s == max_pain:
-            tag = " ←PAIN"
-        elif call_wall is not None and s == call_wall:
-            tag = " ←CALL"
-        elif put_wall is not None and s == put_wall:
-            tag = " ←PUT"
-        lines.append(f"{s_str:>6} | {c_bar:<4} | {p_bar:<4}{tag}")
+    closest_diff = min(abs(x - price) for x in subset)
+
+    lines = ["```", f"{'STRIKE':>{w}} | {'CALL':^4} | {'PUT':^4}"]
+    lines.append("-" * sep_len)
+
+    for s, s_str in zip(subset, strike_labels):
+        c_bar = _oi_bar(calls.get(s, 0), max_oi)
+        p_bar = _oi_bar(puts.get(s, 0), max_oi)
+        tags = []
+        if abs(s - price) == closest_diff:
+            tags.append("NOW")
+        if max_pain is not None and s == max_pain:
+            tags.append("MP")
+        if call_wall is not None and s == call_wall:
+            tags.append("CW")
+        if put_wall is not None and s == put_wall:
+            tags.append("PW")
+        tag = f" ←{'/'.join(tags[:2])}" if tags else ""
+        lines.append(f"{s_str:>{w}} | {c_bar:<4} | {p_bar:<4}{tag}")
 
     lines.append("```")
     return "\n".join(lines)
@@ -634,7 +796,7 @@ def process_asset(key):
         log.error(f"CME data unavailable for {cfg['name']}")
         return None
 
-    expirations, oi_data, price = result
+    expirations, oi_data, price, trade_date = result
     d = cfg["decimals"]
     unit = cfg["unit"]
 
@@ -647,18 +809,46 @@ def process_asset(key):
     front_idx = expirations.index(front)
     front_calls, front_puts = extract_expiry_oi(oi_data, front_idx)
 
-    # ─── 2b. Front-Week (ถ้ามี) ───
-    front_week = select_front_week(expirations)
+    # ─── 2a. ตรวจความสมบูรณ์ของข้อมูล CME ───
+    is_valid, reason = validate_cme_data(price, front_calls, front_puts)
+    if not is_valid:
+        log.error(f"CME data validation failed for {cfg['name']}: {reason}")
+        raise ValueError(reason)
+
+    # ─── 2b. Front-Week / 0DTE (ถ้ามี) ───
+    front_week = select_front_week(expirations, oi_data)
     fw_info = ""
     if front_week and front_week != front:
         fw_idx = expirations.index(front_week)
         fw_calls, fw_puts = extract_expiry_oi(oi_data, fw_idx)
         fw_cw, fw_pw = find_walls(fw_calls, fw_puts, price)
-        if fw_cw is not None and fw_pw is not None:
+        if fw_cw is not None or fw_pw is not None:
+            fw_label = "0DTE (วันนี้)" if front_week["dte"] == 0 else f"Weekly ({front_week['dte']}D)"
             fw_info = (
-                f"\n⚡ **Weekly ({front_week['dte']}D):** "
+                f"\n⚡ **{fw_label}:** "
                 f"Call `{fmt(fw_cw, d)}` • Put `{fmt(fw_pw, d)}`"
             )
+
+    # ─── 2c. P/C Ratio & ΔOI Flow (front-month) ───
+    total_call = sum(front_calls.values())
+    total_put = sum(front_puts.values())
+    pcr_str = f"{total_put / total_call:.2f}" if total_call > 0 else "N/A"
+    d_calls, d_puts = extract_expiry_delta_oi(oi_data, front_idx)
+    if d_calls is not None and d_puts is not None:
+        net_dc = sum(d_calls.values())
+        net_dp = sum(d_puts.values())
+        flow_info = f"\n📊 **OI Flow:** P/C `{pcr_str}` • ΔC `{net_dc:+d}` / ΔP `{net_dp:+d}`"
+        top_dc = max(d_calls.items(), key=lambda x: x[1], default=(None, 0))
+        top_dp = max(d_puts.items(), key=lambda x: x[1], default=(None, 0))
+        fresh_parts = []
+        if top_dc[0] is not None and top_dc[1] >= 10:
+            fresh_parts.append(f"+C `{_fmt_strike(top_dc[0])}` ({top_dc[1]:+d})")
+        if top_dp[0] is not None and top_dp[1] >= 10:
+            fresh_parts.append(f"+P `{_fmt_strike(top_dp[0])}` ({top_dp[1]:+d})")
+        if fresh_parts:
+            flow_info += f"\n🔥 **Fresh OI:** {' • '.join(fresh_parts)}"
+    else:
+        flow_info = f"\n📊 **P/C Ratio:** `{pcr_str}`"
 
     # ─── 3. ดึง IV ───
     iv, iv_is_fallback = get_volatility(cfg)
@@ -666,12 +856,14 @@ def process_asset(key):
     if iv_is_fallback:
         iv_pct += " ⚠️(fallback)"
 
-    # ─── 4. คำนวณ Expected Ranges ───
-    r_1d, r_5d, r_30d = calc_ranges(price, iv, cfg["cal_days"], d)
+    # ─── 4. คำนวณ Expected Ranges (±1σ ~68%) ───
+    r_1d, r_5d, r_30d = calc_ranges(price, iv, cfg.get("trading_days", cfg["cal_days"]), d)
 
     # ─── 5. Max Pain & Walls (front-month) ───
     max_pain = calc_max_pain(front_calls, front_puts, price)
     call_wall, put_wall = find_walls(front_calls, front_puts, price)
+    cw_oi_str = f" ({front_calls.get(call_wall, 0):,})" if call_wall is not None else ""
+    pw_oi_str = f" ({front_puts.get(put_wall, 0):,})" if put_wall is not None else ""
 
     # ─── 6. ASCII chart (front-month OI) ───
     chart = make_ascii_chart(
@@ -680,21 +872,29 @@ def process_asset(key):
 
     # ─── 7. Spot Gold + Spread (เฉพาะทองคำ) ───
     spot_note = ""
+    valid_spot = None
+    spread = None
+    spread_sign = ""
     if key == "gold":
-        spot, spot_source = get_spot_gold()
+        spot, spot_source, is_proxy = get_spot_gold()
         if spot:
-            spread = round(price - spot, d)
+            spread_val = round(price - spot, d)
             # Sanity check: spread ไม่ควรเกิน 2% ของ futures
-            if abs(spread) < price * 0.02:
-                spread_sign = f"+{spread}" if spread >= 0 else f"{spread}"
+            if abs(spread_val) < price * 0.02:
+                valid_spot = spot
+                spread = spread_val
+                spread_sign = f"+{spread:.{d}f}" if spread >= 0 else f"{spread:.{d}f}"
                 price_display = (
                     f"💰 **Futures (CME):** `{fmt(price, d)}`\n"
-                    f"🪙 **Spot (XAU):** `{spot}` "
+                    f"🪙 **Spot (XAU):** `{fmt(spot, d)}` "
                     f"*(Spread: `{spread_sign}{unit}`)*"
                 )
-                spot_note = f"\n*Spot: {spot_source} (PAXG)*"
+                if is_proxy:
+                    spot_note = f"\n*Spot: {spot_source} (PAXG proxy)*"
+                else:
+                    spot_note = f"\n*Spot: {spot_source} (XAU/USD)*"
             else:
-                log.warning(f"Spot/Futures spread too large ({spread}), ignoring spot")
+                log.warning(f"Spot/Futures spread too large ({spread_val}), ignoring spot")
                 price_display = f"💰 **Futures Price:** `{fmt(price, d)}`"
         else:
             price_display = f"💰 **Futures Price:** `{fmt(price, d)}`"
@@ -704,9 +904,41 @@ def process_asset(key):
     # ─── 8. สร้าง Discord Embed ───
     now = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
 
-    exp_short = front["expires_date"].replace("/2026", "/26").replace("/2027", "/27") if front["expires_date"] else ""
+    exp_short = (
+        re.sub(r"/20(\d{2})$", r"/\1", front["expires_date"])
+        if front["expires_date"] else ""
+    )
     exp_suffix = f" • Exp {exp_short}" if exp_short else ""
-    expiry_label = f"{front['code']} ({front['dte']} DTE){exp_suffix}"
+    expiry_label = f"{front['code']} ({front['dte']}D){exp_suffix}"
+    as_of_line = f"\n🗓️ **OI As-of:** `{trade_date}`" if trade_date else ""
+    as_of_footer_short = (
+        re.sub(r",?\s*20\d{2}$", "", trade_date).strip() if trade_date else ""
+    )
+    footer_as_of = f" • OI As-of {as_of_footer_short}" if as_of_footer_short else ""
+
+    if key == "gold" and valid_spot is not None and spread is not None:
+        adj = lambda v: (v - spread) if v is not None else None
+        pine_block = (
+            f"```pinescript\n"
+            f"// {front['code']} ({front['dte']}D) — XAUUSD Spot (Fut {spread_sign})\n"
+            f"fair_value = {fmt_pine(adj(max_pain), d)}  // Fut {fmt(max_pain, d)}\n"
+            f"call_wall  = {fmt_pine(adj(call_wall), d)}  // Fut {fmt(call_wall, d)}\n"
+            f"put_wall   = {fmt_pine(adj(put_wall), d)}  // Fut {fmt(put_wall, d)}\n"
+            f"daily_high = {fmt_pine(adj(r_1d[1]), d)}  // Fut {fmt(r_1d[1], d)}\n"
+            f"daily_low  = {fmt_pine(adj(r_1d[0]), d)}  // Fut {fmt(r_1d[0], d)}\n"
+            f"```"
+        )
+    else:
+        pine_block = (
+            f"```pinescript\n"
+            f"// {front['code']} ({front['dte']}D) — Futures-based levels\n"
+            f"fair_value = {fmt_pine(max_pain, d)}  // Max Pain\n"
+            f"call_wall  = {fmt_pine(call_wall, d)}\n"
+            f"put_wall   = {fmt_pine(put_wall, d)}\n"
+            f"daily_high = {fmt_pine(r_1d[1], d)}\n"
+            f"daily_low  = {fmt_pine(r_1d[0], d)}\n"
+            f"```"
+        )
 
     embed = {
         "title": f"{cfg['icon']} {cfg['name']} — Options & Vol2Vol",
@@ -714,6 +946,7 @@ def process_asset(key):
             f"อัปเดตข้อมูลตรงจาก **CME QuikStrike** | "
             f"เวลา: `{now}`\n"
             f"📅 **Expiry:** `{expiry_label}`"
+            f"{as_of_line}"
         ),
         "color": cfg["color"],
         "fields": [
@@ -722,16 +955,16 @@ def process_asset(key):
                 "value": (
                     f"{price_display}\n"
                     f"⚖️ **Max Pain:** `{fmt(max_pain, d)}`\n"
-                    f"🟢 **Call Wall:** `{fmt(call_wall, d)}`\n"
-                    f"🔴 **Put Wall:** `{fmt(put_wall, d)}`\n"
+                    f"🟢 **Call Wall:** `{fmt(call_wall, d)}`{cw_oi_str}\n"
+                    f"🔴 **Put Wall:** `{fmt(put_wall, d)}`{pw_oi_str}\n"
                     f"📈 **Volatility:** `{iv_pct}` "
                     f"(เหวี่ยง ±{fmt(r_1d[2], d)}{unit}/วัน)"
-                    f"{fw_info}{spot_note}"
+                    f"{flow_info}{fw_info}{spot_note}"
                 ),
                 "inline": False,
             },
             {
-                "name": "📐 EXPECTED RANGES (Vol2Vol)",
+                "name": "📐 EXPECTED RANGES (±1σ ~68%)",
                 "value": (
                     f"☀️ **1-Day:** `{fmt(r_1d[0], d)}` — "
                     f"`{fmt(r_1d[1], d)}`\n"
@@ -749,25 +982,14 @@ def process_asset(key):
             },
             {
                 "name": "📋 Pine Script (TradingView)",
-                "value": (
-                    f"```pinescript\n"
-                    f"// {front['code']} ({front['dte']} DTE) "
-                    f"— Futures-based levels\n"
-                    f"fair_value = {fmt(max_pain, d)}  // Max Pain\n"
-                    f"call_wall  = {fmt(call_wall, d)}\n"
-                    f"put_wall   = {fmt(put_wall, d)}\n"
-                    f"daily_high = {fmt(r_1d[1], d)}\n"
-                    f"daily_low  = {fmt(r_1d[0], d)}\n"
-                    f"```"
-                ),
+                "value": pine_block,
                 "inline": False,
             },
         ],
         "footer": {
             "text": (
-                f"Data Source: CME QuikStrike • "
-                f"{front['code']} ({front['dte']} DTE) • "
-                f"Real Exchange Data"
+                f"CME QuikStrike • {front['code']} ({front['dte']} DTE)"
+                f"{footer_as_of}"
             )
         },
     }
@@ -775,8 +997,8 @@ def process_asset(key):
     log.info(
         f"✅ {cfg['name']}: Price={fmt(price, d)}, "
         f"MaxPain={fmt(max_pain, d)}, "
-        f"CW={fmt(call_wall, d)}, PW={fmt(put_wall, d)}, "
-        f"IV={iv_pct}, Expiry={front['code']}({front['dte']}DTE)"
+        f"CW={fmt(call_wall, d)}{cw_oi_str}, PW={fmt(put_wall, d)}{pw_oi_str}, "
+        f"PCR={pcr_str}, IV={iv_pct}, Expiry={front['code']}({front['dte']}DTE)"
     )
     return embed
 
@@ -788,19 +1010,24 @@ def process_asset(key):
 def safe_process_asset(key):
     """Wrap process_asset → 1 asset ล้มเหลวไม่กระทบตัวอื่น."""
     try:
-        return key, process_asset(key)
+        embed = process_asset(key)
+        if embed is None:
+            return key, None, "No data returned"
+        return key, embed, None
     except Exception as e:
-        log.error(f"Fatal error processing {key}: {e}", exc_info=True)
-        return key, None
+        err = f"{type(e).__name__}: {e}"
+        log.error(f"Fatal error processing {key}: {err}", exc_info=True)
+        return key, None, err
 
 
 def send_to_discord(embeds):
-    """ส่ง embed ไป Discord webhook พร้อม rate-limit handling."""
+    """ส่ง embed ไป Discord webhook พร้อม rate-limit handling. คืนจำนวนที่ส่งสำเร็จ."""
     if not DISCORD_WEBHOOK_URL:
         log.warning("DISCORD_WEBHOOK_URL not set — skipping send")
-        return
+        return 0
 
     session = make_session(retries=2, backoff=1.0)
+    sent_count = 0
 
     for embed in embeds:
         title = embed.get("title", "?")
@@ -811,6 +1038,7 @@ def send_to_discord(embeds):
                 timeout=15,
             )
             resp.raise_for_status()
+            sent_count += 1
             log.info(f"✅ Sent: {title}")
 
             remaining = resp.headers.get("X-RateLimit-Remaining")
@@ -840,6 +1068,7 @@ def send_to_discord(embeds):
                         timeout=15,
                     )
                     resp2.raise_for_status()
+                    sent_count += 1
                     log.info(f"✅ Sent (retry): {title}")
                 except Exception as e2:
                     log.error(f"❌ Failed after retry: {title}: {e2}")
@@ -850,6 +1079,8 @@ def send_to_discord(embeds):
 
         except Exception as e:
             log.error(f"❌ Discord send failed: {title}: {e}")
+
+    return sent_count
 
 
 # ══════════════════════════════════════════════════════
@@ -864,11 +1095,11 @@ def main():
     )
 
     log.info(
-        f"═══ CME Options Tracker v2.0 | Target: {target} | "
+        f"═══ CME Options Tracker v2.1 | Target: {target} | "
         f"{datetime.now(TZ).strftime('%Y-%m-%d %H:%M')} ═══"
     )
 
-    embeds = []
+    results = {}
     failed = []
 
     if target == "all":
@@ -881,29 +1112,48 @@ def main():
                 futures[f] = key
 
             for f in as_completed(futures):
-                key, embed = f.result()
+                key, embed, err = f.result()
                 if embed:
-                    embeds.append(embed)
+                    results[key] = embed
                 else:
-                    failed.append(key)
-                    log.warning(f"⚠️ {key}: No data returned")
+                    failed.append((key, err or "No data returned"))
+                    log.warning(f"⚠️ {key}: {err}")
+        # เรียงลำดับ embed ตาม ASSETS เสมอ
+        embeds = [results[k] for k in ASSETS if k in results]
     else:
-        key, embed = safe_process_asset(target)
-        if embed:
-            embeds.append(embed)
-        else:
-            failed.append(target)
+        key, embed, err = safe_process_asset(target)
+        embeds = [embed] if embed else []
+        if not embed:
+            failed.append((target, err or "No data returned"))
+
+    # สร้าง Warning Embed เมื่อมีสินทรัพย์ล้มเหลว (ไม่ให้ fail เงียบ)
+    if failed:
+        fail_lines = [f"• **{k}**: `{err[:120]}`" for k, err in failed]
+        embeds.append({
+            "title": "⚠️ แจ้งเตือน: ดึงข้อมูลบางสินทรัพย์ไม่สำเร็จ",
+            "description": "\n".join(fail_lines)[:4000],
+            "color": 15158332,
+            "footer": {
+                "text": f"CME Options Tracker v2.1 • {datetime.now(TZ).strftime('%Y-%m-%d %H:%M')}"
+            },
+        })
 
     # Report & Send
     total = len(ASSETS) if target == "all" else 1
+    success_count = total - len(failed)
     log.info(
-        f"Results: {len(embeds)}/{total} success"
-        + (f", failed: {failed}" if failed else "")
+        f"Results: {success_count}/{total} success"
+        + (f", failed: {[k for k, _ in failed]}" if failed else "")
     )
 
     if embeds:
-        send_to_discord(embeds)
-        log.info(f"🏁 Done. Sent {len(embeds)} embed(s).")
+        sent_count = send_to_discord(embeds)
+        if DISCORD_WEBHOOK_URL and sent_count == 0:
+            log.error("❌ Discord delivery failed for all embeds.")
+            sys.exit(1)
+        log.info(f"🏁 Done. Sent {sent_count}/{len(embeds)} embed(s).")
+        if success_count == 0:
+            sys.exit(1)
     else:
         log.error("❌ No embeds generated. Nothing sent to Discord.")
         sys.exit(1)
